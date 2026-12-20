@@ -21,7 +21,8 @@ https://github.com/powerfullz/override-rules
 
 [定制] evinngu/override-rules dist-custom 分支：
 - 落地节点仅加入「选择代理」及 加密货币、金融服务（直连优先）、AI服务、谷歌服务、Youtube、Netflix、TikTok 策略组
-- 前置代理-WARP / 前置代理-普通 = 「选择代理」候选列表去掉落地组
+- 前置代理-WARP / 前置代理-普通 = 「选择代理」候选列表去掉落地组和「手动选择」（避免回环）
+- regex 模式下，地区组和低倍率组排除落地节点（避免回环）
 - 读取 Sub-Store 文件 `custom_rules.yaml`，合并 rule-providers、前置 rules，
   并合并 dns.nameserver-policy / dns.fake-ip-filter / dns.proxy-server-nameserver
 */
@@ -584,7 +585,10 @@ https://github.com/powerfullz/override-rules
         PROXY_GROUPS.MANUAL
       ),
       defaultFallback,
-      frontProxySelector: defaultSelector.filter((candidate) => !landingGroups.includes(candidate))
+      // [定制] 「手动选择」含落地节点，须一并排除，否则 前置代理 → 落地节点 → 前置代理 会形成回环。
+      frontProxySelector: defaultSelector.filter(
+        (candidate) => candidate !== PROXY_GROUPS.MANUAL && !landingGroups.includes(candidate)
+      )
     };
   }
   function buildBaseLists({
@@ -1638,7 +1642,8 @@ https://github.com/powerfullz/override-rules
   function buildRegionGroups(ctx) {
     const { flags, nodes } = ctx;
     const hasLowCost = nodes.lowCostNodes.length > 0 || flags.regexFilter;
-    const tailscaleExcludeFilter = buildNodeExcludeFilter(nodes.tailscaleNodes);
+    // [定制] 落地节点一并排除，避免 regex 模式下地区组/低倍率组按名称匹配到落地节点而形成回环。
+    const nodeExcludeFilter = buildNodeExcludeFilter([...nodes.landingNodes, ...nodes.tailscaleNodes]);
     const lowCostGroup = hasLowCost ? buildGroupByType({
       name: PROXY_GROUPS.LOW_COST,
       icon: ICONS.lowCost,
@@ -1646,12 +1651,12 @@ https://github.com/powerfullz/override-rules
       nodeSource: !flags.regexFilter ? { proxies: nodes.lowCostNodes.map((node) => node.name) } : {
         "include-all": true,
         filter: LOW_COST_NODE_MATCHER.pattern,
-        ...tailscaleExcludeFilter ? { "exclude-filter": tailscaleExcludeFilter } : {}
+        ...nodeExcludeFilter ? { "exclude-filter": nodeExcludeFilter } : {}
       }
     }) : null;
     const countryGroups = nodes.regionLayout.groupedCountries.map((country) => {
       const meta = countriesMeta[country];
-      const excludeFilter = combineExcludeFilters(meta.excludePattern, tailscaleExcludeFilter);
+      const excludeFilter = combineExcludeFilters(meta.excludePattern, nodeExcludeFilter);
       const nodeSource = flags.regexFilter ? {
         "include-all": true,
         filter: meta.pattern,
@@ -1690,16 +1695,27 @@ https://github.com/powerfullz/override-rules
   });
 
   // [定制] custom_rules.yaml：读取 Sub-Store 中名为 custom_rules.yaml 的文件并合并到最终配置
+  function logCustomRules(message, error) {
+    if (typeof console === "undefined") return;
+    const detail = error ? `：${error.message ?? error}` : "";
+    console.log(`[override-rules 定制] custom_rules.yaml ${message}${detail}`);
+  }
   async function loadCustomRules() {
     try {
       if (typeof produceArtifact === "undefined") return null;
       const raw = await produceArtifact({ type: "file", name: "custom_rules.yaml" });
       if (!raw) return null;
       const yamlParser = typeof yaml !== "undefined" ? yaml : typeof YAML !== "undefined" ? YAML : typeof ProxyUtils !== "undefined" && ProxyUtils.yaml ? ProxyUtils.yaml : null;
-      if (!yamlParser) return null;
+      if (!yamlParser) {
+        logCustomRules("未找到可用的 YAML 解析器，已跳过");
+        return null;
+      }
       const parsed = yamlParser.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
+      if (parsed && typeof parsed === "object") return parsed;
+      logCustomRules("内容不是有效的 YAML 对象，已跳过");
+      return null;
+    } catch (error) {
+      logCustomRules("读取或解析失败，已跳过", error);
       return null;
     }
   }
@@ -1730,7 +1746,8 @@ https://github.com/powerfullz/override-rules
         }
         result.dns = dns;
       }
-    } catch {
+    } catch (error) {
+      logCustomRules("合并失败，自定义规则可能未完全生效", error);
     }
     return result;
   }
